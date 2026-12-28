@@ -19,6 +19,7 @@ import math
 import re
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List
 
@@ -53,6 +54,24 @@ from roll.clockstrider.cost_model import (
     power_w,
     synthesize_calibration,
 )
+from roll.clockstrider.dynamic_transition import (
+    RHO_SCALE_DOWN_GRID,
+    TRANSITION_ARMS,
+    TRANSITION_PHASES,
+    UPSTREAM_SCALE_DOWN_RATIO,
+    UPSTREAM_SCALING_DOWN_TRAIN_BATCH_SIZE,
+    DynamicTransitionOptimizer,
+    PromptSpec,
+    RolloutFleet,
+    compare_transition_arms,
+    lpt_kv_balanced_migration,
+    naive_count_balanced_migration,
+    synthetic_fleet,
+    transition_delta_table,
+    upstream_half_split,
+    upstream_should_scale_down,
+    upstream_trigger_threshold,
+)
 from roll.clockstrider.tail_packer import (
     ARMS,
     NATIVE_RHO,
@@ -70,8 +89,13 @@ NO_LOCK_ARMS = ("Native", "L1")
 LOCKED_ARMS = ("L2", "L1+L2", "ClosedLoop")
 
 
+@lru_cache(maxsize=None)
 def _fit_pair(family: str):
-    """Fit both predictors on the same deterministic train split for one family."""
+    """Fit both predictors on the same deterministic train split for one family.
+
+    Cached: the fit is a pure function of ``family`` and the fitted models are
+    only ever read, so sharing them across tests changes no result.
+    """
     points, latencies = synthesize_calibration(families=(family,))
     tr_p, tr_y, ho_p, ho_y = holdout_split(points, latencies, every=3)
     aware = SparseFrequencyAwareElasticityModel().fit(tr_p, tr_y)
@@ -669,6 +693,494 @@ def test_e_iso_token_gate_actually_fires(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(AssertionError, match="iso-token gate failed"):
         run_bench(a)
     assert calls["n"] == 2
+
+
+# ==========================================================================
+# Round 2: dynamic strategy transition against the real upstream mechanism
+#
+# Scored against `synthetic_fleet`, a deterministic UNIT-TEST FIXTURE -- not a
+# hardware measurement and not a replay of any real RLVR trace. Every T/E figure
+# below is a cost-model prediction over that fixture.
+# ==========================================================================
+
+SKEWED = "skewed"
+BALANCED = "balanced"
+
+
+def _transition_model(family: str = "h100") -> SparseFrequencyAwareElasticityModel:
+    aware, _, _, _ = _fit_pair(family)
+    return aware
+
+
+def _arms(fleet: RolloutFleet, family: str = "h100", **kw):
+    decisions = compare_transition_arms(fleet, _transition_model(family),
+                                        device_family=family, **kw)
+    return decisions, transition_delta_table(decisions)
+
+
+# ---- upstream trigger / W // 2 fidelity and mismatch ---------------------
+
+def test_t_upstream_trigger_predicate_is_transcribed_faithfully() -> None:
+    """Count-only, ``int()``-truncated, and disabled for ratio <= 0."""
+    # int(64 * 0.40) == 25, so 24 finished prompts is not yet enough.
+    assert upstream_trigger_threshold(64, UPSTREAM_SCALE_DOWN_RATIO) == 25
+    assert upstream_should_scale_down(25, 64, UPSTREAM_SCALE_DOWN_RATIO) is True
+    assert upstream_should_scale_down(24, 64, UPSTREAM_SCALE_DOWN_RATIO) is False
+    # `not self.has_scaled_down` -- the transition fires at most once.
+    assert upstream_should_scale_down(64, 64, UPSTREAM_SCALE_DOWN_RATIO,
+                                      has_scaled_down=True) is False
+    # `self.infer_scaling_down_progress_ratio > 0` disables scale-down entirely,
+    # which is what the shipped `-1` configs select.
+    assert upstream_should_scale_down(64, 64, -1.0) is False
+    assert upstream_should_scale_down(64, 64, 0.0) is False
+    # Truncation, not rounding: int(10 * 0.39) == 3.
+    assert upstream_trigger_threshold(10, 0.39) == 3
+
+
+def test_t_upstream_split_is_hardcoded_half() -> None:
+    for world_size in (2, 4, 8, 16):
+        first, second = upstream_half_split(world_size)
+        assert len(first) == len(second) == world_size // 2
+        assert first == list(range(world_size // 2))
+        assert second == list(range(world_size // 2, world_size))
+        # reset_status asserts the two halves are equal in length under autoscaling.
+        assert len(first) == len(second)
+    # An odd width retains the smaller half, matching dp_ranks[:len // 2].
+    first, second = upstream_half_split(7)
+    assert (first, second) == ([0, 1, 2], [3, 4, 5, 6])
+
+
+def test_t_count_trigger_mismatches_remaining_work_under_heavy_tail() -> None:
+    """The count-only trigger's blind spot, stated as a number.
+
+    At the same finished-prompt count, a heavy-tail fleet still owes most of its
+    KV traffic while a balanced fleet owes little -- because under a heavy tail
+    the unfinished prompts are exactly the expensive ones. The upstream trigger
+    cannot distinguish the two cases, and then cuts to ``W // 2`` regardless.
+    """
+    skewed = synthetic_fleet(SKEWED)
+    balanced = synthetic_fleet(BALANCED)
+    assert skewed.batch_size == balanced.batch_size
+
+    skew_frac = skewed.remaining_kv_fraction_at_trigger(UPSTREAM_SCALE_DOWN_RATIO)
+    bal_frac = balanced.remaining_kv_fraction_at_trigger(UPSTREAM_SCALE_DOWN_RATIO)
+
+    # Identical trigger threshold, wildly different outstanding work.
+    assert (upstream_trigger_threshold(skewed.batch_size, UPSTREAM_SCALE_DOWN_RATIO)
+            == upstream_trigger_threshold(balanced.batch_size, UPSTREAM_SCALE_DOWN_RATIO))
+    assert skew_frac > 0.70, f"heavy-tail fleet should still owe most of its KV: {skew_frac:.3f}"
+    assert bal_frac < 0.35, f"balanced fleet should owe little: {bal_frac:.3f}"
+    assert skew_frac > 3.0 * bal_frac
+
+    # The mismatch shows up as retained-rank KV imbalance that W // 2 inherits.
+    for fleet, floor in ((skewed, 1.15), (balanced, 1.0)):
+        snapshot = fleet.snapshot(fleet.trigger_step(UPSTREAM_SCALE_DOWN_RATIO))
+        retained, released = upstream_half_split(fleet.world_size)
+        naive = naive_count_balanced_migration(fleet, snapshot, retained, released)
+        assert naive.imbalance >= floor
+    skew_snapshot = skewed.snapshot(skewed.trigger_step(UPSTREAM_SCALE_DOWN_RATIO))
+    bal_snapshot = balanced.snapshot(balanced.trigger_step(UPSTREAM_SCALE_DOWN_RATIO))
+    skew_naive = naive_count_balanced_migration(
+        skewed, skew_snapshot, *upstream_half_split(skewed.world_size))
+    bal_naive = naive_count_balanced_migration(
+        balanced, bal_snapshot, *upstream_half_split(balanced.world_size))
+    assert skew_naive.imbalance > bal_naive.imbalance
+
+
+def test_t_optimizer_departs_from_w_over_two_where_it_should() -> None:
+    """``K_roll*`` is chosen against remaining KV, not pinned to ``W // 2``."""
+    for profile in (SKEWED, BALANCED):
+        fleet = synthetic_fleet(profile)
+        decisions, _ = _arms(fleet)
+        native = decisions["Native"]
+        assert native.k_roll == fleet.world_size // 2
+        assert native.rho_scale_down == UPSTREAM_SCALE_DOWN_RATIO
+        assert native.trigger_is_workload_aware is False
+        # L2 keeps the whole upstream schedule and only adds clocks.
+        assert decisions["L2"].k_roll == fleet.world_size // 2
+        assert decisions["L2"].rho_scale_down == UPSTREAM_SCALE_DOWN_RATIO
+        assert decisions["L2"].trigger_is_workload_aware is False
+        for arm in ("L1", "L1+L2", "ClosedLoop"):
+            assert decisions[arm].trigger_is_workload_aware is True
+            assert decisions[arm].rho_scale_down in RHO_SCALE_DOWN_GRID
+            assert 1 <= decisions[arm].k_roll < fleet.world_size
+
+    # On the balanced fleet the trigger fires late and little tail work remains,
+    # so the optimizer keeps far fewer rollout ranks than the hardcoded half.
+    balanced_decisions, _ = _arms(synthetic_fleet(BALANCED))
+    assert balanced_decisions["L1"].k_roll < synthetic_fleet(BALANCED).world_size // 2
+
+
+# ---- lock budget --------------------------------------------------------
+
+@pytest.mark.parametrize("family", DEVICE_FAMILIES)
+@pytest.mark.parametrize("profile", (SKEWED, BALANCED))
+def test_t_lock_budget_invariant(family: str, profile: str) -> None:
+    decisions, _ = _arms(synthetic_fleet(profile), family=family)
+    for arm in NO_LOCK_ARMS:
+        decision = decisions[arm]
+        assert decision.nonzero_mhz_locks == 0, f"{arm}/{family}/{profile}"
+        assert set(decision.clocks_mhz.values()) == {0}
+        # Zero locks also means zero switch energy: nothing is ever written.
+        assert decision.switch_energy_j == 0.0
+    for arm in LOCKED_ARMS:
+        decision = decisions[arm]
+        assert decision.nonzero_mhz_locks > 0, f"{arm}/{family}/{profile}"
+        dev = DEVICES[family]
+        for phase, mhz in decision.clocks_mhz.items():
+            if mhz:
+                assert dev.sm_mhz_min <= mhz <= dev.sm_mhz_boost, (arm, phase, mhz)
+    assert set(decisions["L1+L2"].clocks_mhz) == set(TRANSITION_PHASES)
+
+
+def test_t_native_clocks_are_sparse_boost_only_anchors() -> None:
+    """``Native`` anchors every phase at default Boost -- the ``0`` sentinel."""
+    fleet = synthetic_fleet(SKEWED)
+    native = DynamicTransitionOptimizer("Native", "h100", _transition_model()).plan(fleet)
+    assert native.clocks_mhz == {phase: 0 for phase in TRANSITION_PHASES}
+    assert native.nonzero_mhz_locks == 0
+    assert "default Boost" in " ".join(native.notes)
+    assert native.migration.policy == "naive_count_balanced"
+
+
+# ---- LPT migration load balance ----------------------------------------
+
+@pytest.mark.parametrize("profile", (SKEWED, BALANCED))
+def test_t_lpt_migration_improves_load_balance(profile: str) -> None:
+    """LPT beats upstream's count-balanced destination choice, like for like.
+
+    Both policies evacuate the same prompts -- the ones on released ranks, which
+    ``MIGRATE_ALL`` has to move anyway -- so migration latency and energy are
+    identical and the only difference is where each migrant lands.
+    """
+    fleet = synthetic_fleet(profile)
+    snapshot = fleet.snapshot(fleet.trigger_step(UPSTREAM_SCALE_DOWN_RATIO))
+    retained, released = upstream_half_split(fleet.world_size)
+    naive = naive_count_balanced_migration(fleet, snapshot, retained, released)
+    lpt = lpt_kv_balanced_migration(fleet, snapshot, retained, released)
+
+    # Apples to apples: same migrated set, same transfer cost.
+    assert set(naive.migrated_prompt_ids) == set(lpt.migrated_prompt_ids)
+    assert naive.migrated_cache_bytes == pytest.approx(lpt.migrated_cache_bytes)
+    assert naive.latency_s == pytest.approx(lpt.latency_s)
+    assert naive.energy_j == pytest.approx(lpt.energy_j)
+
+    # Conservation: every unfinished prompt lands exactly once, on a retained rank.
+    for plan in (naive, lpt):
+        placed = [pid for ids in plan.assignment.values() for pid in ids]
+        assert sorted(placed) == sorted(p.prompt_id for p in snapshot.unfinished)
+        assert len(placed) == len(set(placed))
+        assert set(plan.assignment) == set(retained)
+        assert plan.rank_kv_bytes.keys() == set(retained)
+
+    # The actual improvement.
+    assert lpt.imbalance <= naive.imbalance
+    assert lpt.makespan_bytes <= naive.makespan_bytes
+    assert lpt.mean_bytes == pytest.approx(naive.mean_bytes), "total work is conserved"
+    assert lpt.imbalance == pytest.approx(1.0, abs=0.10)
+
+
+def test_t_lpt_strictly_beats_naive_under_heavy_tail() -> None:
+    """On a skewed fleet the improvement is strict, not just non-worse."""
+    fleet = synthetic_fleet(SKEWED)
+    snapshot = fleet.snapshot(fleet.trigger_step(UPSTREAM_SCALE_DOWN_RATIO))
+    retained, released = upstream_half_split(fleet.world_size)
+    naive = naive_count_balanced_migration(fleet, snapshot, retained, released)
+    lpt = lpt_kv_balanced_migration(fleet, snapshot, retained, released)
+
+    assert naive.imbalance > 1.15, f"fixture must present real imbalance: {naive.imbalance}"
+    assert lpt.imbalance < naive.imbalance
+    assert lpt.makespan_bytes < naive.makespan_bytes
+
+    # The upstream pathology: equal request *counts*, unequal KV bytes.
+    counts = {r: len(ids) for r, ids in naive.assignment.items()}
+    assert max(counts.values()) - min(counts.values()) <= 1, \
+        "upstream does balance counts; that is exactly why it misses the bytes"
+
+    # And it shows up as a shorter predicted tail makespan.
+    optimizer = DynamicTransitionOptimizer("L1", "h100", _transition_model())
+    zero = {phase: 0 for phase in TRANSITION_PHASES}
+    half = fleet.world_size // 2
+    naive_cost = optimizer.evaluate(fleet, UPSTREAM_SCALE_DOWN_RATIO, half, zero,
+                                    "naive_count_balanced")
+    lpt_cost = optimizer.evaluate(fleet, UPSTREAM_SCALE_DOWN_RATIO, half, zero,
+                                  "lpt_kv_balanced")
+    assert lpt_cost["phase_time_s"]["tail_roll"] < naive_cost["phase_time_s"]["tail_roll"]
+
+
+def test_t_migration_is_charged_on_cache_footprint_not_streaming_traffic() -> None:
+    """A migration copies the resident cache, not the whole remaining traffic."""
+    fleet = synthetic_fleet(SKEWED)
+    step = fleet.trigger_step(UPSTREAM_SCALE_DOWN_RATIO)
+    snapshot = fleet.snapshot(step)
+    straggler = max(snapshot.unfinished, key=lambda p: snapshot.remaining_kv_bytes[p.prompt_id])
+    footprint = snapshot.kv_cache_bytes[straggler.prompt_id]
+    traffic = snapshot.remaining_kv_bytes[straggler.prompt_id]
+
+    # Over a long generation the traffic exceeds the footprint by orders of
+    # magnitude; charging the traffic to the interconnect would be nonsense.
+    assert traffic > 100 * footprint
+    assert footprint == pytest.approx(
+        fleet.kv_bytes_per_token * (straggler.prompt_tokens + straggler.generated_at(step)))
+
+    retained, released = upstream_half_split(fleet.world_size)
+    plan = lpt_kv_balanced_migration(fleet, snapshot, retained, released)
+    expected = sum(snapshot.kv_cache_bytes[pid] for pid in plan.migrated_prompt_ids)
+    assert plan.migrated_cache_bytes == pytest.approx(expected)
+    # Sanity on the resulting latency: a few GB over HBM-class bandwidth.
+    assert 0.0 < plan.latency_s < 1.0
+
+
+# ---- dual-win / energy-dominated trends ---------------------------------
+
+@pytest.mark.parametrize("family", DEVICE_FAMILIES)
+def test_t_skewed_strict_dual_win(family: str) -> None:
+    """Strict ``T < 0`` and ``E < 0`` for ``L1+L2`` and ``ClosedLoop`` on skew.
+
+    Run with ``require_ablation_dominance=True``, the configuration that also
+    holds the joint arms to the schedule-only ``L1`` latency. Without it the
+    latency cap is the upstream baseline alone, the energy objective settles
+    right against that cap, and the time win -- while still negative, see
+    :func:`test_t_skewed_never_regresses_latency_under_default_budget` -- is too
+    thin to call a trend. This is a cost-model prediction on a fixture.
+    """
+    _, table = _arms(synthetic_fleet(SKEWED), family=family,
+                     require_ablation_dominance=True)
+    for arm in ("L1+L2", "ClosedLoop"):
+        row = table[arm]
+        assert row["delta_time_pct"] < -1.0, f"{family}/{arm}: T {row['delta_time_pct']:+.2f}%"
+        assert row["delta_energy_pct"] < -10.0, f"{family}/{arm}: E {row['delta_energy_pct']:+.2f}%"
+        assert row["edp_ratio_vs_baseline"] < 1.0
+
+
+@pytest.mark.parametrize("family", DEVICE_FAMILIES)
+def test_t_skewed_never_regresses_latency_under_default_budget(family: str) -> None:
+    """Under the default budget the guarantee is non-regression plus energy.
+
+    The latency cap is the upstream baseline, so no arm may be slower than
+    upstream; the energy win is what the objective then harvests inside it.
+    """
+    _, table = _arms(synthetic_fleet(SKEWED), family=family)
+    for arm in TRANSITION_ARMS:
+        assert table[arm]["delta_time_pct"] <= 1e-6, \
+            f"{family}/{arm} regressed latency: {table[arm]['delta_time_pct']:+.4f}%"
+    for arm in ("L1+L2", "ClosedLoop"):
+        assert table[arm]["delta_energy_pct"] < -5.0, f"{family}/{arm}"
+
+
+@pytest.mark.parametrize("family", DEVICE_FAMILIES)
+def test_t_balanced_is_energy_dominated(family: str) -> None:
+    """On a balanced fleet the win is energy, not latency.
+
+    There is little KV imbalance for LPT to recover and the tail is short, so the
+    schedule layer has little to give; the frequency layer still harvests the
+    low-``alpha`` decode. Energy must dominate the time delta in magnitude.
+    """
+    _, table = _arms(synthetic_fleet(BALANCED), family=family)
+    for arm in ("L1+L2", "ClosedLoop"):
+        row = table[arm]
+        assert row["delta_energy_pct"] < -20.0, f"{family}/{arm}: E {row['delta_energy_pct']:+.2f}%"
+        assert abs(row["delta_energy_pct"]) > abs(row["delta_time_pct"]), (
+            f"{family}/{arm}: expected energy-dominated, got "
+            f"T {row['delta_time_pct']:+.2f}% / E {row['delta_energy_pct']:+.2f}%")
+        assert row["delta_time_pct"] <= 1e-6
+
+
+def test_t_frequency_layer_is_what_buys_the_energy() -> None:
+    """Attribution: ``L2`` (clocks only) cuts energy at unchanged latency."""
+    for profile in (SKEWED, BALANCED):
+        _, table = _arms(synthetic_fleet(profile))
+        l2 = table["L2"]
+        assert l2["delta_energy_pct"] < -5.0, f"{profile}: {l2}"
+        assert l2["delta_time_pct"] == pytest.approx(0.0, abs=1e-6)
+        assert l2["migration_imbalance"] == pytest.approx(
+            table["Native"]["migration_imbalance"]), "L2 must not touch the schedule"
+        # And the schedule layer is what buys the balance.
+        assert table["L1"]["migration_imbalance"] < table["Native"]["migration_imbalance"] + 1e-9
+
+
+# ---- closed loop over the transition ------------------------------------
+
+@pytest.mark.parametrize("profile", (SKEWED, BALANCED))
+def test_t_closed_loop_reports_and_isolates_warmup(profile: str) -> None:
+    decisions, _ = _arms(synthetic_fleet(profile))
+    report = decisions["ClosedLoop"].closed_loop
+    assert report is not None
+    for key in ("feedback_evals", "applied_step_downs", "applied_vetoes",
+                "targets_changed", "warmup_observations", "budget_rollbacks",
+                "safety_vetoes"):
+        assert key in report, key
+        assert isinstance(report[key], int)
+    # Two controlled phases observed per step, warmup excluded from feedback.
+    assert report["warmup_observations"] == report["warmup_steps_isolated"] * 2
+    assert report["feedback_evals"] == (report["steps_observed"]
+                                        - report["warmup_steps_isolated"]) * 2
+    assert report["controlled"] == {"decode": "f_tail_roll", "update": "f_early_train"}
+    assert report["applied_step_downs"] + report["applied_vetoes"] > 0, \
+        "the fixture must actually exercise the loop"
+    # Every other arm runs open-loop.
+    for arm in ("Native", "L1", "L2", "L1+L2"):
+        assert decisions[arm].closed_loop is None
+
+
+def test_t_closed_loop_is_deterministic() -> None:
+    fleet = synthetic_fleet(SKEWED)
+    model = _transition_model()
+    runs = []
+    for _ in range(3):
+        decision = DynamicTransitionOptimizer("ClosedLoop", "h100", model).plan(fleet)
+        runs.append(json.dumps(decision.as_dict(), sort_keys=True))
+    assert runs[0] == runs[1] == runs[2]
+
+
+def test_t_closed_loop_rolls_back_rather_than_breaching_the_budget() -> None:
+    """A step-down that would breach the latency budget is undone."""
+    fleet = synthetic_fleet(BALANCED)
+    optimizer = DynamicTransitionOptimizer("ClosedLoop", "h100", _transition_model())
+    decision = optimizer.plan(fleet)
+    report = decision.closed_loop
+    budget = optimizer.baseline_time_s(fleet)
+
+    assert report["budget_rollbacks"] > 0, "the fixture must exercise the rollback path"
+    # The report rounds to 6 decimals for serialisation.
+    assert report["latency_budget_s"] == pytest.approx(budget, abs=5e-7)
+    assert decision.predicted_time_s <= budget * (1.0 + 1e-9)
+    # A rollback keeps the lock it reverted to, so locks survive the loop.
+    assert decision.nonzero_mhz_locks > 0
+
+
+# ---- structure, determinism, serialisation ------------------------------
+
+def test_t_phase_accounting_is_self_consistent() -> None:
+    fleet = synthetic_fleet(SKEWED)
+    optimizer = DynamicTransitionOptimizer("L1+L2", "h100", _transition_model())
+    decision = optimizer.plan(fleet)
+    times = decision.phase_time_s
+
+    # The tail and the early train overlap on disjoint rank sets.
+    assert times["overlap_window"] == pytest.approx(max(times["tail_roll"],
+                                                        times["early_train"]))
+    expected_total = (times["full_roll"] + times["migration"]
+                      + times["overlap_window"] + times["final_train"])
+    assert decision.predicted_time_s == pytest.approx(expected_total)
+    assert decision.predicted_energy_j == pytest.approx(
+        sum(decision.phase_energy_j.values()) + decision.switch_energy_j)
+    assert all(v >= 0 for v in times.values())
+    assert all(v >= 0 for v in decision.phase_energy_j.values())
+    assert decision.switch_energy_j > 0, "a locked arm must pay for its clock writes"
+    assert decision.predicted_edp == pytest.approx(decision.predicted_time_s
+                                                   * decision.predicted_energy_j)
+
+
+def test_t_switch_energy_is_the_trapezoid_with_no_dead_spin() -> None:
+    """Per-boundary trapezoid, and far below a ``2 * switch_ms * TDP`` penalty."""
+    fleet = synthetic_fleet(SKEWED)
+    switch_ms = 8.0
+    decision = DynamicTransitionOptimizer("L1+L2", "h100", _transition_model()).plan(
+        fleet, switch_ms=switch_ms)
+    dev = DEVICES["h100"]
+    # Four boundaries at most, each crossed by at most `world_size` ranks.
+    ceiling = 4 * fleet.world_size * (switch_ms / 1000.0) * dev.tdp_w
+    assert 0 < decision.switch_energy_j < ceiling
+    fictitious_dead_spin_j = 2.0 * ceiling
+    assert decision.switch_energy_j < fictitious_dead_spin_j
+    # Scaling the switch latency scales the switch energy linearly.
+    doubled = DynamicTransitionOptimizer("L1+L2", "h100", _transition_model()).plan(
+        fleet, switch_ms=2 * switch_ms)
+    if doubled.clocks_mhz == decision.clocks_mhz:
+        assert doubled.switch_energy_j == pytest.approx(2 * decision.switch_energy_j)
+
+
+def test_t_decisions_are_deterministic_and_json_serialisable() -> None:
+    fleet = synthetic_fleet(SKEWED)
+    model = _transition_model()
+    first = {arm: d.as_dict() for arm, d in compare_transition_arms(fleet, model).items()}
+    second = {arm: d.as_dict() for arm, d in compare_transition_arms(fleet, model).items()}
+    assert first == second
+    assert json.loads(json.dumps(first)) == first
+    # Planning a subset must not change any arm's answer.
+    subset = compare_transition_arms(fleet, model, arms=("Native", "L1+L2"))
+    assert set(subset) == {"Native", "L1+L2"}
+    assert subset["L1+L2"].as_dict() == first["L1+L2"]
+
+
+def test_t_fleet_and_optimizer_validation() -> None:
+    with pytest.raises(ValueError):
+        PromptSpec(prompt_id=0, dp_rank=0, prompt_tokens=10, total_new_tokens=0)
+    with pytest.raises(ValueError):
+        PromptSpec(prompt_id=0, dp_rank=-1, prompt_tokens=10, total_new_tokens=4)
+    good = PromptSpec(prompt_id=0, dp_rank=9, prompt_tokens=10, total_new_tokens=4)
+    with pytest.raises(ValueError, match="world_size"):
+        RolloutFleet(world_size=2, batch_size=1, prompts=(good,))
+    with pytest.raises(ValueError, match="half-split"):
+        RolloutFleet(world_size=1, batch_size=1, prompts=(good,))
+    with pytest.raises(ValueError):
+        synthetic_fleet("nonsense")
+    with pytest.raises(ValueError):
+        synthetic_fleet(SKEWED, world_size=8, batch_size=4)
+
+    model = _transition_model()
+    with pytest.raises(ValueError):
+        DynamicTransitionOptimizer("Nope", "h100", model)
+    with pytest.raises(ValueError):
+        DynamicTransitionOptimizer("L1", "not-a-gpu", model)
+    with pytest.raises(ValueError):
+        DynamicTransitionOptimizer("L1", "h100", model, objective="nonsense")
+    with pytest.raises(ValueError):
+        DynamicTransitionOptimizer("L1", "h100", model, max_time_regression_pct=-1.0)
+    with pytest.raises(ValueError):
+        DynamicTransitionOptimizer("L1", "h100", model, scaling_down_train_batch_size=0)
+    optimizer = DynamicTransitionOptimizer("L1", "h100", model)
+    with pytest.raises(ValueError, match="k_roll"):
+        optimizer.evaluate(synthetic_fleet(SKEWED), 0.4, 0,
+                           {p: 0 for p in TRANSITION_PHASES}, "lpt_kv_balanced")
+
+
+def test_t_trigger_that_can_never_fire_is_reported_not_guessed() -> None:
+    """``ratio <= 0`` and an unreachable threshold both yield ``None``."""
+    fleet = synthetic_fleet(BALANCED)
+    assert fleet.trigger_step(-1.0) is None          # upstream's disabled setting
+    assert fleet.trigger_step(0.0) is None
+    assert fleet.trigger_step(2.0) is None           # threshold exceeds the batch
+    assert fleet.remaining_kv_fraction_at_trigger(-1.0) == 1.0
+
+    optimizer = DynamicTransitionOptimizer("L2", "h100", _transition_model())
+    assert optimizer.evaluate(fleet, 2.0, 4, {p: 0 for p in TRANSITION_PHASES},
+                              "naive_count_balanced") is None
+    # A Native/L2 plan whose upstream ratio can never trigger must fail loudly.
+    tiny = RolloutFleet(world_size=2, batch_size=2, prompts=(
+        PromptSpec(prompt_id=0, dp_rank=0, prompt_tokens=16, total_new_tokens=8),
+        PromptSpec(prompt_id=1, dp_rank=1, prompt_tokens=16, total_new_tokens=8)))
+    assert tiny.trigger_step(UPSTREAM_SCALE_DOWN_RATIO) == 0  # int(2 * 0.4) == 0
+    assert upstream_trigger_threshold(2, UPSTREAM_SCALE_DOWN_RATIO) == 0
+
+
+def test_t_scaling_down_train_batch_size_shifts_the_early_train() -> None:
+    """The early-train chunk is sized by upstream's config knob."""
+    fleet = synthetic_fleet(SKEWED)
+    model = _transition_model()
+    assert UPSTREAM_SCALING_DOWN_TRAIN_BATCH_SIZE == 64
+    zero = {phase: 0 for phase in TRANSITION_PHASES}
+    small = DynamicTransitionOptimizer("Native", "h100", model,
+                                       scaling_down_train_batch_size=8).evaluate(
+        fleet, UPSTREAM_SCALE_DOWN_RATIO, 4, zero, "naive_count_balanced")
+    large = DynamicTransitionOptimizer("Native", "h100", model,
+                                       scaling_down_train_batch_size=64).evaluate(
+        fleet, UPSTREAM_SCALE_DOWN_RATIO, 4, zero, "naive_count_balanced")
+    assert large["phase_time_s"]["early_train"] > small["phase_time_s"]["early_train"]
+    # More work moved early means less left for the final train.
+    assert large["phase_time_s"]["final_train"] <= small["phase_time_s"]["final_train"]
+
+
+def test_t_upstream_files_were_not_modified() -> None:
+    """This work adds a module; it never edits the upstream scheduler."""
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD", "--",
+         "roll/distributed", "roll/pipeline", "roll/utils", "examples", "tools"],
+        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120,
+    )
+    assert changed.returncode == 0, changed.stderr
+    assert changed.stdout.strip() == "", f"upstream files modified: {changed.stdout}"
 
 
 # ==========================================================================
