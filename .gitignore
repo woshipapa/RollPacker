@@ -202,6 +202,15 @@ nebula_patch/
 *.out
 examples/scripts_h20
 test*
+# ...but the ClockStrider co-design test suite is tracked source, not scratch.
+# `tests/` itself must be re-included first: git does not descend into an
+# excluded directory, so a negation inside one would never be consulted.
+!tests/
+tests/*
+!tests/clockstrider/
+!tests/clockstrider/**
+tests/clockstrider/**/__pycache__/
+tests/clockstrider/**/*.pyc
 wandb/
 output/
 logs/redundant/
