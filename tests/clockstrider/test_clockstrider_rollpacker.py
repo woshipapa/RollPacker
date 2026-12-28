@@ -535,6 +535,135 @@ def test_e_dry_run_cli_writes_valid_artifacts(tmp_path: Path) -> None:
             < report["frequency_oblivious_holdout_mape_pct"])
 
 
+def test_e_per_iteration_metrics_are_exact(tmp_path: Path) -> None:
+    """Per-iteration averages divide the measured totals by the measured steps.
+
+    Every field is checked against its stated formula, and against the measured
+    step count rather than the warmup-inclusive one -- so a regression that
+    folded warmup iterations into a mean would fail here.
+    """
+    out_dir = tmp_path / "run"
+    a = _dry_run_args(out_dir)
+    result, rows = run_bench(a)
+    validate_result(result, rows)
+
+    native = result["arms"]["Native"]
+    meas = int(result["protocol"]["meas_steps"])
+    warmup = int(result["protocol"]["warmup_steps"])
+    assert (meas, warmup) == (20, 5)
+
+    for arm in ARMS:
+        rec = result["arms"][arm]
+        cmp_ = result["comparisons_vs_native"][arm]
+        assert rec["measured_steps"] == meas
+
+        # mean_iter_time_s == model_time_s / meas_steps
+        assert rec["mean_iter_time_s"] == pytest.approx(rec["model_time_s"] / meas, rel=1e-6)
+        # mean_iter_energy_j == total_energy_j / meas_steps
+        assert rec["mean_iter_energy_j"] == pytest.approx(rec["total_energy_j"] / meas, rel=1e-6)
+        # Dividing by warmup + meas instead would be materially different.
+        assert rec["mean_iter_time_s"] != pytest.approx(
+            rec["model_time_s"] / (meas + warmup), rel=1e-3)
+
+        # The comparison block mirrors the arm record.
+        assert cmp_["mean_iter_time_s"] == rec["mean_iter_time_s"]
+        assert cmp_["mean_iter_energy_j"] == rec["mean_iter_energy_j"]
+
+        # delta_iter_time_s == arm - native (signed; negative means faster)
+        assert cmp_["delta_iter_time_s"] == pytest.approx(
+            rec["mean_iter_time_s"] - native["mean_iter_time_s"], rel=1e-6, abs=1e-9)
+        # delta_iter_time_pct == 100 * (arm / native - 1)
+        assert cmp_["delta_iter_time_pct"] == pytest.approx(
+            100.0 * (rec["mean_iter_time_s"] / native["mean_iter_time_s"] - 1.0), rel=1e-6,
+            abs=1e-9)
+        # iter_energy_reduction_j == native - arm (positive means saving)
+        assert cmp_["iter_energy_reduction_j"] == pytest.approx(
+            native["mean_iter_energy_j"] - rec["mean_iter_energy_j"], rel=1e-6, abs=1e-9)
+        # iter_energy_reduction_pct == 100 * (1 - arm / native)
+        assert cmp_["iter_energy_reduction_pct"] == pytest.approx(
+            100.0 * (1.0 - rec["mean_iter_energy_j"] / native["mean_iter_energy_j"]),
+            rel=1e-6, abs=1e-9)
+
+        for key in ("mean_iter_time_s", "mean_iter_energy_j"):
+            assert isinstance(rec[key], float) and rec[key] > 0 and math.isfinite(rec[key])
+
+    # Native is its own baseline: zero deltas, zero reduction.
+    native_cmp = result["comparisons_vs_native"]["Native"]
+    assert native_cmp["delta_iter_time_s"] == pytest.approx(0.0, abs=1e-9)
+    assert native_cmp["delta_iter_time_pct"] == pytest.approx(0.0, abs=1e-9)
+    assert native_cmp["iter_energy_reduction_j"] == pytest.approx(0.0, abs=1e-9)
+    assert native_cmp["iter_energy_reduction_pct"] == pytest.approx(0.0, abs=1e-9)
+
+    # Sign conventions: the locked arms save per-iteration energy against Native.
+    for arm in LOCKED_ARMS:
+        cmp_ = result["comparisons_vs_native"][arm]
+        assert cmp_["iter_energy_reduction_j"] > 0.0, arm
+        assert cmp_["iter_energy_reduction_pct"] > 0.0, arm
+        assert result["arms"][arm]["mean_iter_energy_j"] < native["mean_iter_energy_j"]
+
+    # The ratios the per-iteration figures are derived from must agree, since
+    # every arm divides by the same measured step count.
+    for arm in ARMS:
+        cmp_ = result["comparisons_vs_native"][arm]
+        assert cmp_["delta_iter_time_pct"] == pytest.approx(
+            100.0 * (cmp_["time_ratio_vs_native"] - 1.0), rel=1e-3, abs=1e-3)
+        assert cmp_["iter_energy_reduction_pct"] == pytest.approx(
+            100.0 * (1.0 - cmp_["energy_ratio_vs_native"]), rel=1e-3, abs=1e-3)
+
+    assert "per_iteration_metrics" in result["protocol"]
+
+
+def test_e_per_iteration_metrics_scale_with_meas_steps(tmp_path: Path) -> None:
+    """Halving the measured steps halves the totals but not the per-iter means."""
+    short = _dry_run_args(tmp_path / "short")
+    short.meas_steps = 7
+    short.warmup_steps = 3
+    result, rows = run_bench(short)
+    validate_result(result, rows)
+    for arm in ARMS:
+        rec = result["arms"][arm]
+        assert rec["measured_steps"] == 7
+        assert rec["warmup_steps_excluded"] == 3
+        assert rec["mean_iter_time_s"] == pytest.approx(rec["model_time_s"] / 7, rel=1e-6)
+        assert rec["mean_iter_energy_j"] == pytest.approx(rec["total_energy_j"] / 7, rel=1e-6)
+
+
+def test_e_validate_result_rejects_a_warmup_polluted_mean(tmp_path: Path) -> None:
+    """The guard is not vacuous: a mean over warmup+meas steps is rejected."""
+    result, rows = run_bench(_dry_run_args(tmp_path / "run"))
+    validate_result(result, rows)  # clean to begin with
+
+    meas = int(result["protocol"]["meas_steps"])
+    warmup = int(result["protocol"]["warmup_steps"])
+    rec = result["arms"]["L2"]
+    rec["mean_iter_time_s"] = rec["model_time_s"] / (meas + warmup)
+    with pytest.raises(AssertionError, match="mean_iter_time_s"):
+        validate_result(result, rows)
+
+
+def test_e_cli_prints_per_iteration_metrics(tmp_path: Path, capsys) -> None:
+    out_dir = tmp_path / "cli"
+    assert bench_main(["--dry-run", "--device-family", "h200", "--warmup-steps", "5",
+                       "--meas-steps", "20", "--arms", ",".join(ARMS),
+                       "--model-path", "/nonexistent/model",
+                       "--dataset-jsonl", str(out_dir / "nope.jsonl"),
+                       "--calib-json", str(out_dir / "nope.json"),
+                       "--out-dir", str(out_dir)]) == 0
+    stdout = capsys.readouterr().out
+
+    assert "per-iteration averages over 20 measured steps" in stdout
+    assert "5 warmup steps 100% excluded" in stdout
+    result = json.loads((out_dir / "result.json").read_text())
+    for arm in ARMS:
+        rec = result["arms"][arm]
+        assert f"iter_T={rec['mean_iter_time_s']:.4f}s" in stdout, arm
+        assert f"iter_E={rec['mean_iter_energy_j']:.2f}J" in stdout, arm
+    for arm in LOCKED_ARMS:
+        cmp_ = result["comparisons_vs_native"][arm]
+        assert f"saves {cmp_['iter_energy_reduction_j']:+.2f}J/iter" in stdout, arm
+        assert f"{cmp_['iter_energy_reduction_pct']:+.2f}%" in stdout, arm
+
+
 def test_e_sha256sums_match_the_written_bytes(tmp_path: Path) -> None:
     out_dir = tmp_path / "run"
     a = _dry_run_args(out_dir)
@@ -553,8 +682,12 @@ def test_e_sha256sums_match_the_written_bytes(tmp_path: Path) -> None:
 
 #: Fields whose value is a real wall-clock or thread-scheduling measurement.
 #: Everything else in a dry run is a pure function of the inputs.
+#: ``mean_iter_energy_j`` is derived from ``total_energy_j``, which carries the
+#: measured clock-transition energy, so it inherits that dependence.
+#: ``mean_iter_time_s`` derives from ``model_time_s`` and stays deterministic.
 _TIMING_ARM_KEYS = ("window_wall_s", "offpath_drain_ms", "clock", "nvml_energy_j",
-                    "clock_transition_energy_j", "total_energy_j", "edp")
+                    "clock_transition_energy_j", "total_energy_j", "edp",
+                    "mean_iter_energy_j")
 _TIMING_ROW_KEYS = ("clock_applied_writes",)
 
 

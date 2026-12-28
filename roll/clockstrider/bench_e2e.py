@@ -12,6 +12,12 @@ Measurement protocol
   warmup step of an arm has completed; ``validate_result`` re-checks that no row
   marked ``is_warmup`` is also marked ``in_timed_window`` and that each arm has
   exactly ``--meas-steps`` in-window rows.
+* **Per-iteration averages.** Each arm record carries ``mean_iter_time_s`` and
+  ``mean_iter_energy_j``, and ``comparisons_vs_native`` carries
+  ``delta_iter_time_s`` / ``delta_iter_time_pct`` and
+  ``iter_energy_reduction_j`` / ``iter_energy_reduction_pct``. All of them
+  divide by the *measured* step count, so a warmup iteration can never enter a
+  mean. Energy is reported as a reduction: positive means the arm saves energy.
 * **Iso-token.** Every arm consumes the identical request set and generates the
   identical token count, so ``tok_r = arm_tokens / native_tokens`` must round to
   exactly ``1.0000``. The run fails loudly if it does not.
@@ -449,6 +455,12 @@ def run_arm(arm: str, a: argparse.Namespace, base_requests: Sequence[RolloutRequ
         clock.close()
 
     total_energy_j = model_energy_j + clock.stats.transition_energy_j
+    # Per-iteration averages over the measured window only. 100% of the
+    # init/prewarm/warmup steps are already outside both totals, so dividing by
+    # the measured step count never mixes a warmup iteration into the mean.
+    measured_steps = len(window.included_steps)
+    mean_iter_time_s = model_time_s / measured_steps if measured_steps else 0.0
+    mean_iter_energy_j = total_energy_j / measured_steps if measured_steps else 0.0
     record: Dict[str, object] = {
         "arm": arm,
         "rho": round(rho, 4),
@@ -466,6 +478,9 @@ def run_arm(arm: str, a: argparse.Namespace, base_requests: Sequence[RolloutRequ
         "clock_transition_energy_j": round(clock.stats.transition_energy_j, 6),
         "total_energy_j": round(total_energy_j, 4),
         "edp": round(model_time_s * total_energy_j, 6),
+        # Per-iteration averages over the measured steps (warmup fully excluded).
+        "mean_iter_time_s": round(mean_iter_time_s, 8),
+        "mean_iter_energy_j": round(mean_iter_energy_j, 6),
         "step_deadline_s": round(step_deadline_s, 6),
         "phase_deadline_s": {p: round(v, 6) for p, v in phase_deadline_s.items()},
         "window_wall_s": round(window.wall_s, 6),
@@ -520,6 +535,8 @@ def run_bench(a: argparse.Namespace, backend_factory=None) -> Tuple[Dict[str, ob
             )
 
     base = arm_records.get("Native", arm_records[arms[0]])
+    base_iter_t = base["mean_iter_time_s"]
+    base_iter_e = base["mean_iter_energy_j"]
     comparisons = {}
     for arm, rec in arm_records.items():
         comparisons[arm] = {
@@ -528,6 +545,18 @@ def run_bench(a: argparse.Namespace, backend_factory=None) -> Tuple[Dict[str, ob
             "energy_ratio_vs_native": round(rec["total_energy_j"] / base["total_energy_j"], 5)
             if base["total_energy_j"] else None,
             "edp_ratio_vs_native": round(rec["edp"] / base["edp"], 5) if base["edp"] else None,
+            # Per-iteration deltas over the measured window. Time deltas are
+            # signed (negative == faster); energy is reported as a *reduction*,
+            # so positive means the arm saves energy against Native.
+            "mean_iter_time_s": rec["mean_iter_time_s"],
+            "mean_iter_energy_j": rec["mean_iter_energy_j"],
+            "delta_iter_time_s": round(rec["mean_iter_time_s"] - base_iter_t, 8),
+            "delta_iter_time_pct": (round(100.0 * (rec["mean_iter_time_s"] / base_iter_t - 1.0), 5)
+                                    if base_iter_t else None),
+            "iter_energy_reduction_j": round(base_iter_e - rec["mean_iter_energy_j"], 6),
+            "iter_energy_reduction_pct": (
+                round(100.0 * (1.0 - rec["mean_iter_energy_j"] / base_iter_e), 5)
+                if base_iter_e else None),
         }
 
     dev = DEVICES[a.device_family]
@@ -563,6 +592,12 @@ def run_bench(a: argparse.Namespace, backend_factory=None) -> Tuple[Dict[str, ob
             "exclusion": ("100% of init/prewarm/warmup steps are outside the timed and NVML "
                           "energy windows; the window opens after the last warmup step"),
             "iso_token_gate": "tok_r == 1.0000 against the Native arm, exact to 4 decimals",
+            "per_iteration_metrics": (
+                "mean_iter_time_s = model_time_s / meas_steps; "
+                "mean_iter_energy_j = total_energy_j / meas_steps; both divide by the "
+                "measured step count only, so no warmup iteration enters either mean. "
+                "delta_iter_time_s/_pct are signed against Native (negative == faster); "
+                "iter_energy_reduction_j/_pct are reductions (positive == saves energy)"),
             "clock_path": ("DeltaLatestAsyncClock: delta-only dedup + Latest-Wins single slot; "
                            "0.0 ms blocking wait on the critical path, drain() is off-path"),
             "transition_energy": ("continuous trapezoid switch_s*(P(f0)+P(f1))/2; no "
@@ -624,7 +659,25 @@ def validate_result(result: Dict[str, object], rows: Sequence[Dict]) -> None:
             raise AssertionError(f"{arm} must emit 0 non-zero MHz locks, got {locks}")
         if arm in ("L2", "L1+L2", "ClosedLoop") and locks <= 0:
             raise AssertionError(f"{arm} must emit >0 non-zero MHz locks, got {locks}")
-        for key in ("model_time_s", "total_energy_j", "edp"):
+        # Per-iteration averages must be the measured-window totals divided by
+        # the measured step count -- never by the warmup-inclusive step count.
+        for total_key, mean_key in (("model_time_s", "mean_iter_time_s"),
+                                    ("total_energy_j", "mean_iter_energy_j")):
+            expected = rec[total_key] / meas
+            if not math.isclose(rec[mean_key], expected, rel_tol=1e-6, abs_tol=1e-9):
+                raise AssertionError(
+                    f"{arm}: {mean_key} {rec[mean_key]} != {total_key}/{meas} = {expected}")
+        cmp_ = result["comparisons_vs_native"][arm]
+        base_rec = result["arms"].get("Native", result["arms"][arms[0]])
+        for key, expected in (
+            ("delta_iter_time_s", rec["mean_iter_time_s"] - base_rec["mean_iter_time_s"]),
+            ("iter_energy_reduction_j",
+             base_rec["mean_iter_energy_j"] - rec["mean_iter_energy_j"]),
+        ):
+            if not math.isclose(cmp_[key], expected, rel_tol=1e-6, abs_tol=1e-9):
+                raise AssertionError(f"{arm}: {key} {cmp_[key]} != {expected}")
+        for key in ("mean_iter_time_s", "mean_iter_energy_j", "model_time_s",
+                    "total_energy_j", "edp"):
             value = rec[key]
             if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise AssertionError(f"{arm}: non-positive/non-finite {key}")
@@ -680,6 +733,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"[clockstrider] holdout MAPE: freq-aware "
           f"{report['frequency_aware_holdout_mape_pct']:.3f}% vs freq-oblivious "
           f"{report['frequency_oblivious_holdout_mape_pct']:.3f}%")
+    print(f"[clockstrider] per-iteration averages over {a.meas_steps} measured steps "
+          f"({a.warmup_steps} warmup steps 100% excluded):")
     for arm in arms:
         rec = result["arms"][arm]
         cmp_ = result["comparisons_vs_native"][arm]
@@ -687,6 +742,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"tok_r={rec['tok_r']:.4f} T={rec['model_time_s']:.4f}s "
               f"E={rec['total_energy_j']:.1f}J EDP x{cmp_['edp_ratio_vs_native']:.3f} "
               f"cp_wait={rec['critical_path_block_ms']:.1f}ms")
+        print(f"[clockstrider]   {'':11s} iter_T={rec['mean_iter_time_s']:.4f}s "
+              f"({cmp_['delta_iter_time_s']:+.4f}s, {cmp_['delta_iter_time_pct']:+.2f}%) | "
+              f"iter_E={rec['mean_iter_energy_j']:.2f}J "
+              f"(saves {cmp_['iter_energy_reduction_j']:+.2f}J/iter, "
+              f"{cmp_['iter_energy_reduction_pct']:+.2f}%)")
     for key, path in paths.items():
         print(f"[clockstrider] wrote {key}: {path}")
     return 0
